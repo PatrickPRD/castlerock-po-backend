@@ -20,6 +20,22 @@ function isDateString(value) {
   return /^\d{4}-\d{2}-\d{2}$/.test(String(value || ''));
 }
 
+function isValidDateString(value) {
+  if (!isDateString(value)) return false;
+  const date = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(date.getTime()) && date.toISOString().slice(0, 10) === value;
+}
+
+function isPositiveInteger(value) {
+  return Number.isInteger(Number(value)) && Number(value) > 0;
+}
+
+function getWeekEnd(weekStart) {
+  const date = new Date(`${weekStart}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + 6);
+  return date.toISOString().slice(0, 10);
+}
+
 function normalizeLeaveYearStart(value) {
   const match = String(value || '').trim().match(/^(\d{2})-(\d{2})$/);
   if (!match) return '01-01';
@@ -251,21 +267,138 @@ router.post(
   async (req, res) => {
     const { week_start, entries } = req.body || {};
 
-    if (!isDateString(week_start)) {
+    if (!isValidDateString(week_start)) {
       return res.status(400).json({ error: 'week_start is required (YYYY-MM-DD)' });
     }
 
-    const normalizedEntries = Array.isArray(entries) ? entries : [];
-    for (const entry of normalizedEntries) {
-      if (entry.leave_type && !LEAVE_TYPES.has(entry.leave_type)) {
-        return res.status(400).json({
-          error: `Invalid leave_type: ${entry.leave_type}`
-        });
+    const submittedEntries = Array.isArray(entries) ? entries : [];
+    const submittedClears = Array.isArray(req.body && req.body.clear_entries)
+      ? req.body.clear_entries
+      : [];
+    const weekEnd = getWeekEnd(week_start);
+    const failedEntries = [];
+    const addFailure = (entry, index, error) => {
+      failedEntries.push({
+        index,
+        worker_id: entry && entry.worker_id != null ? Number(entry.worker_id) : null,
+        work_date: entry && entry.work_date ? String(entry.work_date) : null,
+        error
+      });
+    };
+
+    // Validate everything before changing persisted rows. This lets a bad row be
+    // reported without preventing the rest of the week's entries from saving.
+    const candidates = [];
+    const seenEntryKeys = new Set();
+    submittedEntries.forEach((entry, index) => {
+      if (!entry || typeof entry !== 'object') {
+        addFailure(entry, index, 'Entry is invalid.');
+        return;
       }
-    }
+      if (!isPositiveInteger(entry.worker_id)) {
+        addFailure(entry, index, 'Worker is missing or invalid.');
+        return;
+      }
+      if (!isValidDateString(entry.work_date) || entry.work_date < week_start || entry.work_date > weekEnd) {
+        addFailure(entry, index, 'Work date must be within the selected week.');
+        return;
+      }
+      if (!isPositiveInteger(entry.site_id) || !isPositiveInteger(entry.location_id)) {
+        addFailure(entry, index, 'Site and location are required.');
+        return;
+      }
+      if (!isPositiveInteger(entry.stage_id)) {
+        addFailure(entry, index, 'Stage is required.');
+        return;
+      }
+      if (entry.leave_type && !LEAVE_TYPES.has(entry.leave_type)) {
+        addFailure(entry, index, 'Leave type is invalid.');
+        return;
+      }
+
+      const key = `${Number(entry.worker_id)}|${entry.work_date}`;
+      if (seenEntryKeys.has(key)) {
+        addFailure(entry, index, 'There is more than one entry for this worker and date.');
+        return;
+      }
+      seenEntryKeys.add(key);
+      candidates.push({
+        index,
+        worker_id: Number(entry.worker_id),
+        work_date: entry.work_date,
+        site_id: Number(entry.site_id),
+        location_id: Number(entry.location_id),
+        stage_id: Number(entry.stage_id),
+        leave_type: entry.leave_type || null
+      });
+    });
 
     const conn = await db.getConnection();
     try {
+      const workerIds = [...new Set(candidates.map(entry => entry.worker_id))];
+      const siteIds = [...new Set(candidates.map(entry => entry.site_id))];
+      const locationIds = [...new Set(candidates.map(entry => entry.location_id))];
+      const stageIds = [...new Set(candidates.map(entry => entry.stage_id))];
+      const findByIds = async (table, fields, ids) => {
+        if (!ids.length) return [];
+        const [rows] = await conn.query(
+          `SELECT ${fields} FROM ${table} WHERE id IN (${ids.map(() => '?').join(', ')})`,
+          ids
+        );
+        return rows;
+      };
+      const [workerRows, siteRows, locationRows, stageRows] = await Promise.all([
+        findByIds('workers', 'id, date_of_employment, left_at', workerIds),
+        findByIds('sites', 'id', siteIds),
+        findByIds('locations', 'id, site_id', locationIds),
+        findByIds('po_stages', 'id', stageIds)
+      ]);
+      const workersById = new Map(workerRows.map(row => [Number(row.id), row]));
+      const sitesById = new Set(siteRows.map(row => Number(row.id)));
+      const locationsById = new Map(locationRows.map(row => [Number(row.id), Number(row.site_id)]));
+      const stagesById = new Set(stageRows.map(row => Number(row.id)));
+      const validEntries = candidates.filter(entry => {
+        const worker = workersById.get(entry.worker_id);
+        if (!worker) {
+          addFailure(entry, entry.index, 'Worker no longer exists.');
+          return false;
+        }
+        const employmentStart = worker.date_of_employment ? formatDate(new Date(worker.date_of_employment)) : null;
+        const employmentEnd = worker.left_at ? formatDate(new Date(worker.left_at)) : null;
+        if ((employmentStart && entry.work_date < employmentStart) || (employmentEnd && entry.work_date > employmentEnd)) {
+          addFailure(entry, entry.index, 'Work date is outside this worker’s employment dates.');
+          return false;
+        }
+        if (!sitesById.has(entry.site_id)) {
+          addFailure(entry, entry.index, 'Site no longer exists.');
+          return false;
+        }
+        if (locationsById.get(entry.location_id) !== entry.site_id) {
+          addFailure(entry, entry.index, 'The selected location does not belong to this site.');
+          return false;
+        }
+        if (!stagesById.has(entry.stage_id)) {
+          addFailure(entry, entry.index, 'Stage no longer exists.');
+          return false;
+        }
+        return true;
+      });
+
+      const clearEntries = [];
+      const seenClearKeys = new Set();
+      submittedClears.forEach((entry, index) => {
+        if (!entry || !isPositiveInteger(entry.worker_id) || !isValidDateString(entry.work_date)
+          || entry.work_date < week_start || entry.work_date > weekEnd) {
+          addFailure(entry, `clear-${index}`, 'Unable to clear this entry because its worker or date is invalid.');
+          return;
+        }
+        const key = `${Number(entry.worker_id)}|${entry.work_date}`;
+        if (!seenClearKeys.has(key) && !seenEntryKeys.has(key)) {
+          seenClearKeys.add(key);
+          clearEntries.push({ worker_id: Number(entry.worker_id), work_date: entry.work_date });
+        }
+      });
+
       await conn.beginTransaction();
 
       const [timesheetResult] = await conn.query(
@@ -278,33 +411,21 @@ router.post(
       );
       const timesheetId = timesheetResult.insertId;
 
-      await conn.query(
-        'DELETE FROM timesheet_entries WHERE timesheet_id = ?',
-        [timesheetId]
-      );
-
-      if (normalizedEntries.length > 0) {
-        const values = [];
-        const placeholders = normalizedEntries.map(entry => {
-          values.push(
-            timesheetId,
-            entry.worker_id,
-            entry.work_date,
-            entry.site_id,
-            entry.location_id,
-            entry.stage_id || null,
-            entry.leave_type || null
-          );
-          return '(?, ?, ?, ?, ?, ?, ?)';
-        });
-
+      for (const entry of clearEntries) {
         await conn.query(
-          `
-          INSERT INTO timesheet_entries
+          'DELETE FROM timesheet_entries WHERE timesheet_id = ? AND worker_id = ? AND work_date = ?',
+          [timesheetId, entry.worker_id, entry.work_date]
+        );
+      }
+
+      for (const entry of validEntries) {
+        await conn.query(
+          `INSERT INTO timesheet_entries
             (timesheet_id, worker_id, work_date, site_id, location_id, stage_id, leave_type)
-          VALUES ${placeholders.join(', ')}
-          `,
-          values
+           VALUES (?, ?, ?, ?, ?, ?, ?)
+           ON DUPLICATE KEY UPDATE site_id = VALUES(site_id), location_id = VALUES(location_id),
+             stage_id = VALUES(stage_id), leave_type = VALUES(leave_type)`,
+          [timesheetId, entry.worker_id, entry.work_date, entry.site_id, entry.location_id, entry.stage_id, entry.leave_type]
         );
       }
 
@@ -313,14 +434,19 @@ router.post(
       logAudit({
         table_name: 'timesheets',
         record_id: timesheetId,
-        action: normalizedEntries.length > 0 ? 'UPDATE' : 'CREATE',
+        action: validEntries.length > 0 || clearEntries.length > 0 ? 'UPDATE' : 'CREATE',
         old_data: null,
-        new_data: { week_start, entries_count: normalizedEntries.length },
+        new_data: { week_start, entries_count: validEntries.length, failed_entries_count: failedEntries.length },
         changed_by: req.user.id,
         req
       }).catch(err => console.error('Timesheet save audit log failed:', err));
 
-      res.json({ success: true });
+      res.json({
+        success: true,
+        saved_count: validEntries.length,
+        cleared_count: clearEntries.length,
+        failed_entries: failedEntries
+      });
     } catch (err) {
       await conn.rollback();
       console.error('SAVE TIMESHEETS ERROR:', err);

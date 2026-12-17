@@ -135,6 +135,25 @@
   background: #fef2f2;
 }
 
+.timesheet-day-row.entry-save-error {
+  grid-template-columns: 160px 1fr 1fr 1fr;
+  padding: 0.65rem;
+  border: 1px solid #dc2626;
+  border-radius: 0.375rem;
+  background: #fef2f2;
+}
+
+.timesheet-day-row.entry-save-error select {
+  border-color: #dc2626;
+}
+
+.timesheet-entry-error {
+  grid-column: 2 / -1;
+  color: #b91c1c;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
 .timesheet-day-row.leave-row label {
   color: #374151;
 }
@@ -198,5 +217,13 @@
 
   .timesheet-day-row {
     grid-template-columns: 1fr;
+  }
+
+  .timesheet-day-row.entry-save-error {
+    grid-template-columns: 1fr;
+  }
+
+  .timesheet-entry-error {
+    grid-column: auto;
   }
 }

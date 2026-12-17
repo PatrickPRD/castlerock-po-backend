@@ -19,6 +19,7 @@ const saveWeekBtn = document.getElementById('saveWeekBtn');
 const workerSearchInput = document.getElementById('workerSearch');
 const weekSelect = document.getElementById('weekSelect');
 const timesheetWarningsEl = document.getElementById('timesheetWarnings');
+const timesheetSaveFeedbackEl = document.getElementById('timesheetSaveFeedback');
 
 let currentWeekStart = getWeekStart(new Date());
 let workers = [];
@@ -35,6 +36,7 @@ let leaveSettings = null;
 let leaveUsage = new Map();
 const siteLocationMap = new Map();
 let siteStageId = null;
+const entryErrors = new Map();
 
 const LEAVE_TYPE_PREFIX = 'leave:';
 const LEAVE_TYPES = {
@@ -135,6 +137,68 @@ function renderWarnings(warnings) {
 
   timesheetWarningsEl.appendChild(list);
   timesheetWarningsEl.style.display = 'block';
+}
+
+function entryKey(workerId, date) {
+  return `${workerId}|${date}`;
+}
+
+function clearEntryError(workerId, date) {
+  const key = entryKey(workerId, date);
+  if (!entryErrors.delete(key)) return;
+  const row = timesheetTable.querySelector(`.timesheet-day-row[data-worker-id="${workerId}"][data-date="${date}"]`);
+  if (row) {
+    row.classList.remove('entry-save-error');
+    row.querySelectorAll('select').forEach(select => select.removeAttribute('aria-invalid'));
+    row.querySelector('.timesheet-entry-error')?.remove();
+  }
+  renderSaveFeedback();
+}
+
+function renderSaveFeedback() {
+  if (!timesheetSaveFeedbackEl) return;
+  timesheetSaveFeedbackEl.innerHTML = '';
+  if (!entryErrors.size) {
+    timesheetSaveFeedbackEl.style.display = 'none';
+    return;
+  }
+  const heading = document.createElement('strong');
+  heading.textContent = `${entryErrors.size} entr${entryErrors.size === 1 ? 'y needs' : 'ies need'} attention. The other entries were saved.`;
+  const list = document.createElement('ul');
+  entryErrors.forEach((message, key) => {
+    const item = document.createElement('li');
+    const [workerId, date] = key.split('|');
+    const worker = workers.find(candidate => String(candidate.id) === workerId);
+    const name = worker ? `${worker.first_name || ''} ${worker.last_name || ''}`.trim() : 'Worker';
+    item.textContent = `${name} — ${date}: ${message}`;
+    list.appendChild(item);
+  });
+  timesheetSaveFeedbackEl.append(heading, list);
+  timesheetSaveFeedbackEl.style.display = 'block';
+}
+
+function showEntryErrors(failures) {
+  entryErrors.clear();
+  timesheetTable.querySelectorAll('.entry-save-error').forEach(row => {
+    row.classList.remove('entry-save-error');
+    row.querySelectorAll('select').forEach(select => select.removeAttribute('aria-invalid'));
+    row.querySelector('.timesheet-entry-error')?.remove();
+  });
+  (failures || []).forEach(failure => {
+    if (!failure || !failure.worker_id || !failure.work_date) return;
+    const key = entryKey(failure.worker_id, failure.work_date);
+    const message = failure.error || 'This entry could not be saved.';
+    entryErrors.set(key, message);
+    const row = timesheetTable.querySelector(`.timesheet-day-row[data-worker-id="${failure.worker_id}"][data-date="${failure.work_date}"]`);
+    if (!row) return;
+    row.classList.add('entry-save-error');
+    row.querySelectorAll('select').forEach(select => select.setAttribute('aria-invalid', 'true'));
+    const error = document.createElement('div');
+    error.className = 'timesheet-entry-error';
+    error.textContent = message;
+    row.appendChild(error);
+  });
+  renderSaveFeedback();
 }
 
 function getWeekNumber(date) {
@@ -440,6 +504,7 @@ function renderWorkers() {
       stageSelect.innerHTML = buildStageOptions(entry ? entry.stage_id : '');
 
       siteSelect.addEventListener('change', async () => {
+        clearEntryError(worker.id, day.dateString);
         const siteId = siteSelect.value;
         if (!siteId) {
           locationSelect.innerHTML = '<option value="">Select location</option>';
@@ -460,6 +525,7 @@ function renderWorkers() {
       });
 
       locationSelect.addEventListener('change', () => {
+        clearEntryError(worker.id, day.dateString);
         const leaveType = getLeaveTypeFromValue(locationSelect.value);
         if (leaveType) {
           applyLeaveSelection(siteSelect.value, stageSelect, leaveType);
@@ -472,6 +538,7 @@ function renderWorkers() {
       });
 
       stageSelect.addEventListener('change', () => {
+        clearEntryError(worker.id, day.dateString);
         const leaveType = getLeaveTypeFromValue(locationSelect.value);
         if (leaveType) return;
         updateSummaryCell(worker.id, day.dateString, siteSelect.value, locationSelect.value, stageSelect.value, null);
@@ -641,6 +708,8 @@ function setLeaveRowState(dayRow, locationSelect, leaveType) {
 }
 
 async function loadWeek() {
+  entryErrors.clear();
+  renderSaveFeedback();
   updateWeekLabels();
   await loadSites();
   await loadStages();
@@ -668,6 +737,8 @@ async function saveWeek() {
   const weekStartString = toDateString(currentWeekStart);
   const dayRows = timesheetTable.querySelectorAll('.timesheet-day-row');
   const payloadEntries = [];
+  const clearEntries = [];
+  const clientFailures = [];
 
   for (const row of dayRows) {
     const workerId = row.dataset.workerId;
@@ -681,24 +752,24 @@ async function saveWeek() {
     const leaveType = getLeaveTypeFromValue(locationValue);
 
     if (siteId && !locationValue) {
-      showToast('Please select a location for every selected site', 'warning');
-      return;
+      clientFailures.push({ worker_id: Number(workerId), work_date: date, error: 'Select a location for the selected site.' });
+      continue;
     }
 
     if (siteId && !leaveType && !stageId) {
-      showToast('Please select a stage for every selected site', 'warning');
-      return;
+      clientFailures.push({ worker_id: Number(workerId), work_date: date, error: 'Select a stage for the selected site.' });
+      continue;
     }
 
     if (siteId && leaveType) {
       const siteLocationId = siteLocationMap.get(Number(siteId));
       if (!siteLocationId) {
-        showToast('Site location is missing for this site', 'warning');
-        return;
+        clientFailures.push({ worker_id: Number(workerId), work_date: date, error: 'The site location is missing for this site.' });
+        continue;
       }
       if (!siteStageId) {
-        showToast('Site stage is missing. Please contact an admin.', 'warning');
-        return;
+        clientFailures.push({ worker_id: Number(workerId), work_date: date, error: 'The site stage is missing. Please contact an admin.' });
+        continue;
       }
       payloadEntries.push({
         worker_id: Number(workerId),
@@ -717,22 +788,35 @@ async function saveWeek() {
         stage_id: Number(stageId),
         leave_type: null
       });
+    } else if (!siteId) {
+      clearEntries.push({
+        worker_id: Number(workerId),
+        work_date: date
+      });
     }
   }
 
   saveWeekBtn.disabled = true;
   try {
-    await api('/timesheets', 'POST', {
+    const result = await api('/timesheets', 'POST', {
       week_start: weekStartString,
-      entries: payloadEntries
+      entries: payloadEntries,
+      clear_entries: clearEntries
     });
-    showToast('Timesheets saved', 'success');
-    await refreshWeekOptions();
-    await loadWeek();
+    const failures = [...clientFailures, ...(result.failed_entries || [])];
+    showEntryErrors(failures);
+    if (failures.length) {
+      showToast(`${result.saved_count || 0} saved; ${failures.length} need attention`, 'warning');
+      setDirty(true);
+    } else {
+      showToast('Timesheets saved', 'success');
+      await refreshWeekOptions();
+      await loadWeek();
+    }
   } catch (err) {
     showToast(err.message || 'Failed to save timesheets', 'error');
   } finally {
-    saveWeekBtn.disabled = false;
+    setDirty(isDirty);
   }
 }
 
